@@ -1,0 +1,761 @@
+---
+title: "HABs SOMLIT-Astan clean code"
+output: html_document
+date: "2026-11-25"
+---
+
+# Libraries
+```{r}
+library(tidyverse)
+library(treemapify)
+library(colorspace)
+library(ggtext)
+library(vegan)
+library(lubridate)
+library(ggpubr)
+source("R/eov.R")
+set.seed(2026)
+case_dir <- "case-studies/SOMLIT-Astan"
+input_dir <- file.path(case_dir, "data")
+output_dir <- file.path(case_dir, "outputs")
+figure_dir <- file.path(output_dir, "figures")
+dir.create(figure_dir, recursive = TRUE, showWarnings = FALSE)
+```
+
+# Phytoplankton table and sample metadata (prepared upstream with phyto-tax-pr2)
+```{r}
+result <- run_workflow(file.path(input_dir, "phytoplankton.csv"),
+                       file.path(input_dir, "metadata.csv"), output_dir)
+sample_cols <- result$metadata$sampleID
+asvs_v4_onlyphyto_filtered <- result$data
+stopifnot("taxo_phyto" %in% names(result$data))
+asvs_v4_onlyhabs_filtered <- result$data %>% filter(is_hab == "Yes")
+asvs_v4_habs_with_pot_filtered <- result$data %>% filter(is_hab != "No")
+eov_summary <- result$summary %>% rename(Sample = sampleID)
+data_env <- result$metadata %>% transmute(Sample = sampleID, Date = as.Date(substr(eventDate, 1, 10)),
+                                          Latitude = decimalLatitude, Longitude = decimalLongitude)
+```
+
+# Shared settings
+```{r}
+# Colors of the taxonomic groups
+base_colors <- c( "Dinophyceae" = "#058790",
+  "Haptophyta" = "#886998",
+  "Raphidophyceae" = "#910B37",
+  "Diatoms" = "#F88127",
+  "Dictyochophyceae" = "#85A873")
+
+# Addition of a "season" column in data_env and formatting dataset
+get_season <- function(date) {
+  month_day <- format(date, "%m-%d")
+  if (month_day >= "03-20" & month_day < "06-21") {
+    return("Spring")
+  } else if (month_day >= "06-21" & month_day < "09-22") {
+    return("Summer")
+  } else if (month_day >= "09-22" & month_day < "12-21") {
+    return("Autumn")
+  } else {
+    return("Winter")
+  }
+}
+
+data_env <- data_env %>%
+  mutate(Date = as.Date(Date))
+
+data_env <- data_env %>%
+  mutate(season = sapply(Date, get_season)) %>%
+  relocate(season, .after = Date)
+
+sample_season_map <- data_env %>%
+  select(Sample, season) 
+```
+
+# FIGURE S2 D: Treemap of HAB species by season
+```{r}
+hab_long <- asvs_v4_onlyhabs_filtered %>%
+  select(Species, taxo_phyto, all_of(sample_cols)) %>%
+  pivot_longer(
+    cols = all_of(sample_cols),
+    names_to = "Sample",
+    values_to = "nreads"
+  ) %>%
+  left_join(sample_season_map, by = "Sample")
+```
+
+```{r}
+hab_species_abundance_season <- hab_long %>%
+  group_by(season, Species, taxo_phyto) %>%
+  summarise(total_reads = sum(nreads, na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(season) %>%
+  mutate(relative_abundance = pct(total_reads, sum(total_reads))) %>%
+  ungroup() %>%
+  mutate(Species = str_replace_all(Species, "_", " ")) %>%
+  mutate(label = paste0(Species, "\n", taxo_phyto, "\n", sprintf("%.1f%%", relative_abundance))) %>%
+  mutate(Species = paste0("<i>", Species, "</i>")) %>%
+  mutate(season = factor(season, levels = c("Spring", "Summer", "Autumn", "Winter")))
+```
+
+```{r}
+# Extracting the species and assigning them a color
+species_groups_season <- hab_species_abundance_season %>%
+  distinct(Species, taxo_phyto) %>%
+  arrange(taxo_phyto, Species) %>%
+  group_by(taxo_phyto) %>%
+  group_map(~ {
+    n <- nrow(.x)
+    taxo <- .y$taxo_phyto
+    base_col <- base_colors[[taxo]]
+    
+    colors <- if(n > 1) {
+      colorRampPalette(c(colorspace::lighten(base_col, 0.5), base_col))(n)
+    } else {
+      base_col
+    }
+    
+    tibble(Species = .x$Species, color = colors)
+  }) %>%
+  bind_rows()
+
+hab_species_abundance_season_colored <- hab_species_abundance_season %>%
+  left_join(species_groups_season, by = "Species")
+
+species_order_season <- species_groups_season$Species  
+hab_species_abundance_season_colored$Species <- factor(
+  hab_species_abundance_season_colored$Species,
+  levels = species_order_season
+)
+
+species_colors_season <- setNames(species_groups_season$color, species_groups_season$Species)
+
+
+treemap_species_season <- ggplot(hab_species_abundance_season_colored, 
+       aes(area = relative_abundance, fill = Species, label = label, subgroup = Species)) +
+  geom_treemap() +
+  geom_treemap_text(colour = "black", place = "center", grow = FALSE, reflow = TRUE) +
+  geom_point(aes(x = 0, y = 0, color = taxo_phyto), 
+             alpha = 0, size = 0) +
+  facet_wrap(~ season, scales = "free") +
+  scale_fill_manual(values = species_colors_season) +  
+  scale_color_manual(
+    name = "Taxonomic group",
+    values = base_colors,
+    guide = guide_legend(
+      override.aes = list(alpha = 1, size = 6, shape = 15)
+    )
+  ) +
+  labs(title = "Relative abundance of HAB species") +
+  theme(
+    plot.title   = element_text(size = 36, face = "bold"),
+    legend.title = element_text(size = 28),
+    legend.text  = ggtext::element_markdown(size = 26),
+    legend.location = "plot",
+    strip.text       = element_text(size = 32, face = "bold", color = "gray20"),
+    strip.background = element_rect(fill = "gray95", color = "gray70"),
+    axis.ticks = element_blank(),
+    axis.text  = element_blank(),
+    axis.title   = element_blank()
+  ) +
+  guides(
+    fill = guide_legend(position = "right", nrow = 24),
+    color = guide_legend(position = "bottom", nrow = 1, 
+              override.aes = list(alpha = 1, size = 7, shape = 15))
+  )
+
+treemap_species_season
+
+ggsave(file.path(figure_dir, "FigS2D_treemap_species_season.pdf"), plot = treemap_species_season, width = 16, height = 11)
+```
+
+# FIGURE 2D: Treemap at genus level, including potentially HABs, by season
+```{r}
+hab_long_genus <- asvs_v4_habs_with_pot_filtered %>%
+  select(Genus, taxo_phyto, all_of(sample_cols)) %>%
+  pivot_longer(
+    cols = all_of(sample_cols),
+    names_to = "Sample",
+    values_to = "nreads"
+  ) %>%
+  left_join(sample_season_map, by = "Sample")
+```
+
+```{r}
+hab_genus_abundance_season <- hab_long_genus %>%
+  group_by(season, Genus, taxo_phyto) %>%
+  summarise(total_reads = sum(nreads, na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(season) %>%
+  mutate(relative_abundance = pct(total_reads, sum(total_reads))) %>%
+  ungroup() %>%
+  mutate(label = paste0(Genus, "\n", taxo_phyto, "\n", sprintf("%.1f%%", relative_abundance))) %>%
+  mutate(Genus = paste0("<i>", Genus, "</i>")) %>%
+  mutate(season = factor(season, levels = c("Spring", "Summer", "Autumn", "Winter")))
+```
+
+```{r}
+# Extracting the genera and assigning them a color
+genus_groups_season <- hab_genus_abundance_season %>%
+  distinct(Genus, taxo_phyto) %>%
+  arrange(taxo_phyto, Genus) %>%
+  group_by(taxo_phyto) %>%
+  group_map(~ {
+    n <- nrow(.x)
+    taxo <- .y$taxo_phyto
+    base_col <- base_colors[[taxo]]
+    
+    colors <- if(n > 1) {
+      colorRampPalette(c(colorspace::lighten(base_col, 0.5), base_col))(n)
+    } else {
+      base_col
+    }
+    
+    tibble(Genus = .x$Genus, color = colors)
+  }) %>%
+  bind_rows()
+
+hab_genus_abundance_season_colored <- hab_genus_abundance_season %>%
+  left_join(genus_groups_season, by = "Genus")
+
+genus_order_season <- genus_groups_season$Genus  
+hab_genus_abundance_season_colored$Genus <- factor(
+  hab_genus_abundance_season_colored$Genus,
+  levels = genus_order_season
+)
+
+genus_colors_season <- setNames(genus_groups_season$color, genus_groups_season$Genus)
+
+
+treemap_genus_season <- ggplot(hab_genus_abundance_season_colored, 
+       aes(area = relative_abundance, fill = Genus, label = label, subgroup = Genus)) +
+  geom_treemap() +
+  geom_treemap_text(colour = "black", place = "center", grow = FALSE, reflow = TRUE) +
+  geom_point(aes(x = 0, y = 0, color = taxo_phyto), 
+             alpha = 0, size = 0) +
+  facet_wrap(~ season, scales = "free") +
+  scale_fill_manual(values = genus_colors_season) +  
+  scale_color_manual(
+    name = "Taxonomic group",
+    values = base_colors,
+    guide = guide_legend(
+      override.aes = list(alpha = 1, size = 6, shape = 15)
+    )
+  ) +
+  labs(title = "Relative abundance of HAB genus") +
+  theme(
+    plot.title   = element_text(size = 36, face = "bold"),
+    legend.title = element_text(size = 28),
+    legend.text  = ggtext::element_markdown(size = 26),
+    legend.location = "plot",
+    strip.text       = element_text(size = 32, face = "bold", color = "gray20"),
+    strip.background = element_rect(fill = "gray95", color = "gray70"),
+    axis.ticks = element_blank(),
+    axis.text  = element_blank(),
+    axis.title   = element_blank()
+  ) +
+  guides(
+    fill = guide_legend(position = "right", nrow = 24),
+    color = guide_legend(position = "bottom", nrow = 1, 
+              override.aes = list(alpha = 1, size = 7, shape = 15))
+  )
+
+treemap_genus_season
+
+ggsave(file.path(figure_dir, "Fig2D_treemap_genus_season.pdf"), plot = treemap_genus_season, width = 16, height = 11)
+```
+
+# FIGURE S2 C: Monthly average relative abundance of HAB species
+```{r}
+# Associating each species in each sample with the number of reads and date of sampling
+hab_long_bydate <- asvs_v4_onlyhabs_filtered %>%
+  select(Species, taxo_phyto, all_of(sample_cols)) %>%
+  pivot_longer(
+    cols = all_of(sample_cols),
+    names_to = "Sample",
+    values_to = "nreads"
+  ) %>%
+  left_join(data_env %>% select(Sample, Date), by = "Sample")
+
+# Calculating relative abundance of each species in the HAB community, per sampling date
+hab_abundance_bydate <- hab_long_bydate %>%
+  group_by(Date, Species, taxo_phyto) %>%
+  summarise(total_reads = sum(nreads, na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(Date) %>%
+  mutate(relative_abundance = pct(total_reads, sum(total_reads))) %>%
+  ungroup() %>%
+  mutate(Species = str_replace_all(Species, "_", " ")) %>%
+  mutate(Species = paste0("<i>", Species, "</i>")) %>%
+  mutate(month_num = factor(lubridate::month(Date), levels = 1:12, labels = month.name))  # "January", "February", etc.
+```
+
+```{r}
+# Calculating the average relative abundance of each species for each month
+hab_abundance_monthly_avg <- hab_abundance_bydate %>%
+  group_by(month_num, Species, taxo_phyto) %>%
+  summarise(relative_abundance = mean(relative_abundance, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(month_num = factor(month_num, levels = month.name))  # order Jan -> Dec
+
+# Assigning a color to each species
+species_groups_monthly <- hab_abundance_monthly_avg %>%
+  distinct(Species, taxo_phyto) %>%
+  arrange(taxo_phyto, Species) %>%
+  group_by(taxo_phyto) %>%
+  group_map(~ {
+    n <- nrow(.x)
+    taxo <- .y$taxo_phyto
+    base_col <- base_colors[[taxo]]
+    
+    colors <- if (n > 1) {
+      colorRampPalette(c(colorspace::lighten(base_col, 0.5), base_col))(n)
+    } else {
+      base_col
+    }
+    
+    tibble(Species = .x$Species, color = colors)
+  }) %>%
+  bind_rows()
+
+hab_abundance_monthly_avg_colored <- hab_abundance_monthly_avg %>%
+  left_join(species_groups_monthly, by = "Species")
+
+species_order_monthly <- species_groups_monthly$Species
+hab_abundance_monthly_avg_colored$Species <- factor(
+  hab_abundance_monthly_avg_colored$Species,
+  levels = species_order_monthly
+)
+
+species_colors_monthly <- setNames(species_groups_monthly$color, species_groups_monthly$Species)
+
+barplot_hab_monthly_avg <- ggplot(hab_abundance_monthly_avg_colored, 
+       aes(x = month_num, y = relative_abundance, fill = Species)) +
+  geom_col(position = "stack") +
+  scale_fill_manual(values = species_colors_monthly) +
+  labs(
+    title = "Monthly average of the relative abundance of HAB species (2008-2017)",
+    x = "", y = "Relative Abundance of HAB species"
+  ) +
+  theme_bw() +
+  theme(
+    plot.title   = element_text(size = 36, face = "bold"),
+    axis.text.x  = element_text(angle = 45, hjust = 1, vjust = 1, size = 26),
+    axis.text.y  = element_text(size = 26),
+    axis.title.y = element_text(size = 28),
+    legend.position = "none"
+  )
+
+barplot_hab_monthly_avg
+
+ggsave(file.path(figure_dir, "FigS2C_barplot_monthly_species.pdf"), plot = barplot_hab_monthly_avg, width = 20, height = 11)
+```
+
+# FIGURE 2C: Monthly average relative abundance at genus level, including "Potentially HABs"
+```{r}
+# Associating each genus in each sample with the number of reads and date of sampling
+hab_long_bydate_genus <- asvs_v4_habs_with_pot_filtered %>%
+  select(Genus, taxo_phyto, all_of(sample_cols)) %>%
+  pivot_longer(
+    cols = all_of(sample_cols),
+    names_to = "Sample",
+    values_to = "nreads"
+  ) %>%
+  left_join(data_env %>% select(Sample, Date), by = "Sample")
+
+# Calculating relative abundance of each genus in the HAB community, per sampling date
+hab_abundance_bydate_genus <- hab_long_bydate_genus %>%
+  group_by(Date, Genus, taxo_phyto) %>%
+  summarise(total_reads = sum(nreads, na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(Date) %>%
+  mutate(relative_abundance = pct(total_reads, sum(total_reads))) %>%
+  ungroup() %>%
+  mutate(Genus = paste0("<i>", Genus, "</i>")) %>%
+  mutate(month_num = factor(lubridate::month(Date), levels = 1:12, labels = month.name))  # "January", "February", etc.
+```
+
+```{r}
+# Calculating the average relative abundance of each genus for each month
+hab_abundance_monthly_avg_genus <- hab_abundance_bydate_genus %>%
+  group_by(month_num, Genus, taxo_phyto) %>%
+  summarise(relative_abundance = mean(relative_abundance, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(month_num = factor(month_num, levels = month.name))  # order Jan -> Dec
+
+# Assigning a color to each genus
+genus_groups_monthly <- hab_abundance_monthly_avg_genus %>%
+  distinct(Genus, taxo_phyto) %>%
+  arrange(taxo_phyto, Genus) %>%
+  group_by(taxo_phyto) %>%
+  group_map(~ {
+    n <- nrow(.x)
+    taxo <- .y$taxo_phyto
+    base_col <- base_colors[[taxo]]
+    
+    colors <- if (n > 1) {
+      colorRampPalette(c(colorspace::lighten(base_col, 0.5), base_col))(n)
+    } else {
+      base_col
+    }
+    
+    tibble(Genus = .x$Genus, color = colors)
+  }) %>%
+  bind_rows()
+
+hab_abundance_monthly_avg_genus_colored <- hab_abundance_monthly_avg_genus %>%
+  left_join(genus_groups_monthly, by = "Genus")
+
+genus_order_monthly <- genus_groups_monthly$Genus
+hab_abundance_monthly_avg_genus_colored$Genus <- factor(
+  hab_abundance_monthly_avg_genus_colored$Genus,
+  levels = genus_order_monthly
+)
+
+genus_colors_monthly <- setNames(genus_groups_monthly$color, genus_groups_monthly$Genus)
+
+barplot_hab_monthly_avg_genus <- ggplot(hab_abundance_monthly_avg_genus_colored, 
+       aes(x = month_num, y = relative_abundance, fill = Genus)) +
+  geom_col(position = "stack") +
+  scale_fill_manual(values = genus_colors_monthly) +
+  labs(
+    title = "Monthly average of the relative abundance of HAB genus (2008-2017)",
+    x = "", y = "Relative Abundance of HAB genus"
+  ) +
+  theme_bw() +
+  theme(
+    plot.title   = element_text(size = 36, face = "bold"),
+    axis.text.x  = element_text(angle = 45, hjust = 1, vjust = 1, size = 26),
+    axis.text.y  = element_text(size = 26),
+    axis.title.y = element_text(size = 28),
+    legend.position = "none"
+  )
+
+barplot_hab_monthly_avg_genus
+
+ggsave(file.path(figure_dir, "Fig2C_barplot_monthly_genus.pdf"), plot = barplot_hab_monthly_avg_genus, width = 20, height = 11)
+```
+
+# FIGURE S2 A: HABs abundance in phytoplankton over time
+```{r}
+# Sample-level EOV percentages; arithmetic mean only when samples share a date.
+rel_hab_sum <- share_by_date(eov_summary, data_env, "hab_species_pct")
+```
+
+```{r}
+# We want to flag each spring season on the graph with a green background
+years <- data_env$Date %>% year() %>% unique() %>% sort()
+
+spring_dates <- tibble(
+  year = years,
+  Min = as.Date(paste0(years, "-03-20")),
+  Max = as.Date(paste0(years, "-06-21"))
+)
+
+plot_time <- ggplot() +
+  geom_rect(data = spring_dates, aes(xmin = Min, xmax = Max, ymin = -Inf, ymax = Inf), 
+            alpha = 0.25, fill = "green4") +
+  geom_line(data = rel_hab_sum, aes(y = rel_abund, x = Date), 
+            color = "black", linetype = "dashed", linewidth = 0.4) +
+  geom_point(data = rel_hab_sum, aes(y = rel_abund, x = Date), 
+             color = "gray30", size = 1.4) +
+  theme_bw() +
+  labs(title = "", x = "", y = "HAB Relative Abundance (%) of Phytoplankton Reads") +
+  scale_x_date(date_breaks = "4 months", expand = c(.04, 0)) +
+  theme(
+    axis.title.x     = element_text(size = 34, hjust = 0.5),
+    axis.title.y     = element_text(size = 34, hjust = 0.5),
+    axis.text.x      = element_text(size = 30, angle = 45, hjust = .9, vjust = .9),
+    axis.text.y      = element_text(size = 30)
+  )
+  
+plot_time 
+
+ggsave(file.path(figure_dir, "FigS2A_timeseries_species.pdf"), plot = plot_time, width = 20, height = 14)
+```
+
+# FIGURE 2A: Time-series at genus level ("Potentially HABs included")
+```{r}
+# Shared inclusive indicator, including unresolved HAB-associated genera.
+rel_hab_sum_genus <- share_by_date(eov_summary, data_env, "inclusive_hab_pct")
+
+plot_time_genus <- ggplot() +
+  geom_rect(data = spring_dates, aes(xmin = Min, xmax = Max, ymin = -Inf, ymax = Inf), 
+            alpha = 0.25, fill = "green4") +
+  geom_line(data = rel_hab_sum_genus, aes(y = rel_abund, x = Date), 
+            color = "black", linetype = "dashed", linewidth = 0.4) +
+  geom_point(data = rel_hab_sum_genus, aes(y = rel_abund, x = Date), 
+             color = "gray30", size = 1.4) +
+  theme_bw() +
+  labs(title = "", x = "", y = "HAB Relative Abundance (%) of Phytoplankton Reads") +
+  scale_x_date(date_breaks = "4 months", expand = c(.04, 0)) +
+  theme(
+    axis.title.x     = element_text(size = 34, hjust = 0.5),
+    axis.title.y     = element_text(size = 34, hjust = 0.5),
+    axis.text.x      = element_text(size = 30, angle = 45, hjust = .9, vjust = .9),
+    axis.text.y      = element_text(size = 30)
+  )
+  
+plot_time_genus 
+
+ggsave(file.path(figure_dir, "Fig2A_timeseries_genus.pdf"), plot = plot_time_genus, width = 20, height = 14)
+```
+
+# FIGURE S2 B: Boxplot at species level
+```{r}
+# Boxplots by seasons
+rel_hab_sum <- rel_hab_sum %>%
+  left_join(data_env %>% distinct(Date, season), by = "Date") %>%
+  mutate(season = factor(season, levels = c("Winter", "Spring", "Summer", "Autumn")))
+
+color_seasons <- c("Winter" = "lightblue",
+                  "Spring" = "chartreuse3",
+                  "Summer" = "deeppink2",
+                  "Autumn" = "sienna2")
+
+boxplot_hab_season <- ggplot(rel_hab_sum, aes(x = season, y = rel_abund)) +
+  geom_jitter(
+    width = 0.2,
+    size = 4.5,
+    color = "black",
+    alpha = 0.8
+  ) +
+  geom_boxplot(
+    aes(fill = season),
+    alpha = 0.7,
+    outlier.shape = NA,
+    lwd = 0.8,
+    color = "gray30"
+  ) +
+  geom_pwc(
+    method = "t_test",
+    p.adjust.method = "bonferroni",
+    p.adjust.by = "panel",
+    label = "p.adj.signif",
+    hide.ns = TRUE,
+    label.size = 10,
+    size = 0.8,
+    step.increase = 0.08
+  ) +
+  scale_fill_manual(
+    name = "",
+    values = color_seasons,
+    guide = guide_legend(override.aes = list(alpha = 0.7))
+  ) +
+  labs(
+    title = "",
+    x = "", y = "HAB Relative Abundance of Phytoplankton Reads"
+  ) +
+  theme_bw() +
+  theme(
+    axis.title.x     = element_text(size = 34, hjust = 0.5),
+    axis.title.y     = element_text(size = 34, hjust = 0.5),
+    axis.text.x      = element_text(size = 30),
+    axis.text.y      = element_text(size = 30),
+    legend.title     = element_text(size = 30),
+    legend.text      = element_text(size = 30),
+    legend.position  = "bottom",
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray90", color = "black", linewidth = 0.5),
+    strip.text       = element_text(size = 30, face = "bold")
+  )
+
+boxplot_hab_season
+
+ggsave(file.path(figure_dir, "FigS2B_boxplot_season_species.pdf"), plot = boxplot_hab_season, width = 17, height = 12)
+```
+
+# FIGURE 2B: Boxplot at genus level ("Potentially HABs included")
+```{r}
+# Boxplots by seasons
+rel_hab_sum_genus <- rel_hab_sum_genus %>%
+  left_join(data_env %>% distinct(Date, season), by = "Date") %>%
+  mutate(season = factor(season, levels = c("Winter", "Spring", "Summer", "Autumn")))
+
+boxplot_hab_season_genus <- ggplot(rel_hab_sum_genus, aes(x = season, y = rel_abund)) +
+  geom_jitter(
+    width = 0.2,
+    size = 4.5,
+    color = "black",
+    alpha = 0.8
+  ) +
+  geom_boxplot(
+    aes(fill = season),
+    alpha = 0.7,
+    outlier.shape = NA,
+    lwd = 0.8,
+    color = "gray30"
+  ) +
+  geom_pwc(
+    method = "t_test",
+    p.adjust.method = "bonferroni",
+    p.adjust.by = "panel",
+    label = "p.adj.signif",
+    hide.ns = TRUE,
+    label.size = 10,
+    size = 0.8,
+    step.increase = 0.08
+  ) +
+  scale_fill_manual(
+    name = "",
+    values = color_seasons,
+    guide = guide_legend(override.aes = list(alpha = 0.7))
+  ) +
+  labs(
+    title = "",
+    x = "", y = "HAB Relative Abundance of Phytoplankton Reads"
+  ) +
+  theme_bw() +
+  theme(
+    axis.title.x     = element_text(size = 34, hjust = 0.5),
+    axis.title.y     = element_text(size = 34, hjust = 0.5),
+    axis.text.x      = element_text(size = 30),
+    axis.text.y      = element_text(size = 30),
+    legend.title     = element_text(size = 30),
+    legend.text      = element_text(size = 30),
+    legend.position  = "bottom",
+    panel.grid.minor = element_blank(),
+    strip.background = element_rect(fill = "gray90", color = "black", linewidth = 0.5),
+    strip.text       = element_text(size = 30, face = "bold")
+  )
+
+boxplot_hab_season_genus
+
+ggsave(file.path(figure_dir, "Fig2B_boxplot_season_genus.pdf"), plot = boxplot_hab_season_genus, width = 17, height = 12)
+```
+
+# FIGURE S6 : Treemap of HAB species (whole time series)
+```{r}
+hab_species_abundance_v4 <- asvs_v4_onlyhabs_filtered %>%
+  rowwise() %>%
+  mutate(total_reads = sum(c_across(all_of(sample_cols)), na.rm = TRUE)) %>%
+  ungroup() %>%
+  group_by(Species, taxo_phyto) %>%
+  summarise(total_reads = sum(total_reads, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(relative_abundance = pct(total_reads, sum(total_reads))) %>%
+  mutate(Species = str_replace_all(Species, "_", " ")) %>%
+  mutate(label = paste0(Species, "\n", taxo_phyto, "\n", sprintf("%.1f%%", relative_abundance))) %>%
+  mutate(Species = paste0("<i>", Species, "</i>"))
+
+# Extracting the species and assigning them a color
+species_groups_v4 <- hab_species_abundance_v4 %>%
+  distinct(Species, taxo_phyto) %>%
+  arrange(taxo_phyto, Species) %>%
+  group_by(taxo_phyto) %>%
+  group_map(~ {
+    n <- nrow(.x)
+    taxo <- .y$taxo_phyto
+    base_col <- base_colors[[taxo]]
+
+    colors <- if(n > 1) {
+      colorRampPalette(c(colorspace::lighten(base_col, 0.5), base_col))(n)
+    } else {
+      base_col
+    }
+
+    tibble(Species = .x$Species, color = colors)
+  }) %>%
+  bind_rows()
+
+hab_species_abundance_v4_colored <- hab_species_abundance_v4 %>%
+  left_join(species_groups_v4, by = "Species")
+
+species_order_v4 <- species_groups_v4$Species
+hab_species_abundance_v4_colored$Species <- factor(
+  hab_species_abundance_v4_colored$Species,
+  levels = species_order_v4
+)
+
+species_colors_v4 <- setNames(species_groups_v4$color, species_groups_v4$Species)
+
+
+treemap_species_v4 <- ggplot(hab_species_abundance_v4_colored,
+       aes(area = relative_abundance, fill = Species, label = label, subgroup = Species)) +
+  geom_treemap() +
+  geom_treemap_text(colour = "black", place = "center", grow = FALSE, reflow = TRUE) +
+  geom_point(aes(x = 0, y = 0, color = taxo_phyto),
+             alpha = 0, size = 0) +
+  scale_fill_manual(values = species_colors_v4) +
+  scale_color_manual(
+    name = "Taxonomic group",
+    values = base_colors,
+    guide = guide_legend(
+      override.aes = list(alpha = 1, size = 6, shape = 15)
+    )
+  ) +
+  labs(title = "Relative abundance of HAB species") +
+  theme(
+    plot.title   = element_text(size = 36, face = "bold"),
+    legend.title = element_text(size = 28),
+    legend.text  = ggtext::element_markdown(size = 26),
+    legend.location = "plot",
+    axis.ticks = element_blank(),
+    axis.text  = element_blank(),
+    axis.title   = element_blank()
+  ) +
+  guides(
+    fill = guide_legend(position = "right", nrow = 24),
+    color = guide_legend(position = "bottom", nrow = 1,
+              override.aes = list(alpha = 1, size = 7, shape = 15))
+  )
+
+treemap_species_v4
+
+ggsave(file.path(figure_dir, "FigS6A_treemap_species.pdf"), plot = treemap_species_v4, width = 16, height = 11)
+```
+
+# FIGURE S6: Stacked bar chart of HAB species over time
+```{r}
+# Uses hab_abundance_bydate, computed in the Figure S2 C section
+# Assigning a color to each species
+species_groups_bydate <- hab_abundance_bydate %>%
+  distinct(Species, taxo_phyto) %>%
+  arrange(taxo_phyto, Species) %>%
+  group_by(taxo_phyto) %>%
+  group_map(~ {
+    n <- nrow(.x)
+    taxo <- .y$taxo_phyto
+    base_col <- base_colors[[taxo]]
+
+    colors <- if (n > 1) {
+      colorRampPalette(c(colorspace::lighten(base_col, 0.5), base_col))(n)
+    } else {
+      base_col
+    }
+
+    tibble(Species = .x$Species, color = colors)
+  }) %>%
+  bind_rows()
+
+hab_abundance_bydate_colored <- hab_abundance_bydate %>%
+  left_join(species_groups_bydate, by = "Species")
+
+species_order_bydate <- species_groups_bydate$Species
+hab_abundance_bydate_colored$Species <- factor(
+  hab_abundance_bydate_colored$Species,
+  levels = species_order_bydate
+)
+
+species_colors_bydate <- setNames(species_groups_bydate$color, species_groups_bydate$Species)
+
+barplot_hab_bydate_contour <- ggplot(hab_abundance_bydate_colored,
+       aes(x = Date, y = relative_abundance, fill = Species)) +
+  geom_col(position = "stack", width = 11, colour = "gray40", linewidth = 0.15) +
+  scale_x_date(date_breaks = "4 months", date_labels = "%Y-%m-%d") +
+  scale_fill_manual(values = species_colors_bydate) +
+  labs(
+    title = "Relative abundance of HAB species over time",
+    x = "", y = "Relative Abundance of HAB species"
+  ) +
+  theme_bw() +
+  theme(
+    plot.title   = element_text(size = 36, face = "bold"),
+    axis.text.x  = element_text(angle = 45, hjust = 1, vjust = 1, size = 26),
+    axis.text.y  = element_text(size = 26),
+    axis.title.y = element_text(size = 28),
+    legend.position = "none"
+  )
+
+barplot_hab_bydate_contour
+
+ggsave(file.path(figure_dir, "FigS6B_barplot_bydate_species.pdf"), plot = barplot_hab_bydate_contour, width = 20, height = 11)
+```

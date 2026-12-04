@@ -1,0 +1,5 @@
+args <- commandArgs(trailingOnly=TRUE)
+if (!length(args) %in% c(3L,4L)) stop("Usage: Rscript run_eov.R phytoplankton.csv metadata.csv outputs [PR2.xlsx]")
+source("R/eov.R")
+result <- if(length(args)==4L) run_workflow(args[1],args[2],args[3],args[4]) else run_workflow(args[1],args[2],args[3])
+message("Exported ", nrow(result$summary), " sample records to ", args[3])

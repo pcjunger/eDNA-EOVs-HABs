@@ -1,0 +1,656 @@
+---
+title: "HABs NEREA (Mare Chiara and Sarno)"
+output: html_document
+date: "2026-11-26"
+---
+
+# Libraries
+```{r}
+library(tidyverse)
+library(treemapify)
+library(colorspace)
+library(ggtext)
+library(vegan)
+library(lubridate)
+library(ggpubr)
+```
+
+# 18S V9 data import
+```{r}
+asvs_v9 <- read.table("V9-18S Table_MarcoBolo_Stazione Zoologica A.Dohrn.csv",
+                   header = TRUE, sep = ";", skip = 10)
+
+asvs_v9 <- asvs_v9 %>%
+  rename(sequence = Code) %>%
+  relocate(X, X.1, X.2, X.3, X.4, X.5, X.6, X.7, X.8, .after = sequence) %>%
+  rename(Domain = X, Supergroup = X.1, Division = X.2, Subdivision = X.3, Class = X.4, Order = X.5, Family = X.6, Genus = X.7, Species = X.8)
+```
+
+# Environmental data import
+```{r}
+meta_raw <- read.csv("V9-18S Table_MarcoBolo_Stazione Zoologica A.Dohrn.csv",
+                      header = FALSE,
+                      sep = ";",
+                      skip = 4,
+                      nrows = 7,    # reads lines 5 to 11
+                      check.names = FALSE)
+
+data_env <- as.data.frame(t(meta_raw[, -1]))
+colnames(data_env) <- meta_raw[[1]]
+
+data_env <- data_env %>%
+  rename(
+    Sample    = `Code `,
+    Latitude  = `Latitude [degrees_north]`,
+    Longitude = `Longitude [degrees_east]`,
+    Date      = `Sampling Date[YYYY-MM-DD]`,
+    Time      = `Sampling Times [hh:mm:ss]`,
+    Depth     = `Sampling Depth [m]`,
+    Site      = `Site`
+  ) %>%
+  select(Sample, Latitude, Longitude, Date, Time, Depth, Site) %>%
+  mutate(Sample = gsub("[- ]+", ".", trimws(Sample)))
+
+rownames(data_env) <- NULL
+
+# Some rows are filled with NAs
+data_env <- data_env %>%
+  filter(!is.na(Date))
+```
+
+# Function to generate a new column with the phytoplankton groups from taxonomy (PR2 v5.1.0)
+```{r}
+phyto_tax <- function(data) {
+  data %>%
+    mutate(
+      taxo_phyto = case_when(
+        # Diatoms
+        Class %in% c("Mediophyceae", "Bacillariophyceae", "Coscinodiscophyceae", "Diatomeae_X") ~ "Diatoms",
+
+        # Named classes we keep as-is
+        Class %in% c("Bolidophyceae", "Dictyochophyceae", "Chrysophyceae", "Raphidophyceae",
+                     "Phaeophyceae", "Pinguiophyceae", "Dinophyceae", "Pelagophyceae",
+                     "Chlorarachniophyceae", "Chloropicophyceae", "Mamiellophyceae", "MOCH") ~ Class,
+
+        # Other groups by subdivision/order/division
+        Subdivision %in% c("Chrompodellids") ~ Subdivision,
+        Order %in% c("Euglyphida") ~ Order,
+        Division %in% c("Prasinodermophyta", "Streptophyta", "Rhodophyta", "Haptophyta", "Cryptophyta") ~ Division,
+
+        # MOCH group
+        grepl("Euglenophyceae", Order) ~ "Euglenophyceae",
+
+        # Unclassified Archaeplastida
+        grepl("Archaeplastida", Supergroup) & (is.na(Division) | grepl("^unclassified_", Division)) ~ "Unclassified Archaeplastida",
+
+        # Unclassified Chlorophyta
+        grepl("Chlorophyta", Division) & (is.na(Class) | grepl("^unclassified_", Class)) ~ "Unclassified Chlorophyta",
+
+        # Other Chlorophyta
+        Class %in% c("Chlorodendrophyceae", "Chlorophyceae", "Nephroselmidophyceae", "Pedinophyceae",
+                     "Prasino-Clade-9", "Pyramimonadophyceae", "Trebouxiophyceae", "Ulvophyceae") ~ "Other Chlorophyta",
+        Class %in% c("Chlorophyta_XX", "unclassified_Chlorophyta_X") ~ "Other Chlorophyta",
+
+        # Other Gyrista
+        Class %in% c("Chrysomerophyceae", "Developea", "Eustigmatophyceae", "Gyrista_X", "Hyphochytriomyceta","Peronosporomycetes",
+                    "Pirsoniales", "Xanthophyceae", "Chrysoparadoxophyceae","Olisthodiscophyceae","Synchromophyceae") ~ "Other Gyrista",
+
+        # Unclassified Gyrista
+        grepl("Gyrista", Subdivision) & (is.na(Class) | grepl("^unclassified_", Class)) ~ "Unclassified Gyrista",
+
+        # Unclassified Stramenopiles
+        grepl("Stramenopiles", Division) & (is.na(Subdivision) | Subdivision == "Stramenopiles_X" | grepl("^unclassified_", Class)) ~ "Unclassified Stramenopiles",
+
+        # Other Stramenopiles
+        Subdivision %in% c("Bigyra") ~ "Other Stramenopiles",
+
+        # Fallback
+        TRUE ~ "Other"
+      )
+    )
+}
+```
+
+# Function to define what is phytoplankton or not
+```{r}
+flag_phyto <- function(data) {
+
+  # List of phototrophic Dinophyceae genera
+  photo_dino <- c(
+    "Pileidinium", "Posoniella", "Ceratium", "Neoceratium", "Protoceratium", "Ceratocorys", "Pyrodinium", "Alexandrium", "Amylax",
+    "Gonyaulax", "Lingulodinium", "Coolia", "Ostreopsis", "Pyrocystis", "Fragilidium", "Pyrophacus", "Testudodinium", "Brachidinium",
+    "Akashiwo", "Amphidinium", "Apicoporus", "Bispinodinium", "Cochlodinium", "Gymnodinium", "Gyrodinium", "Paragymnodinium",
+    "Margalefidinium", "Barrufeta", "Moestrupia", "Lepidodinium", "Spiniferodinium", "Togula", "Torodinium", "Hemidinium", "Karenia",
+    "Karlodinium", "Takayama", "Polykrikos", "Jadwigia", "Heterodinium", "Woloszynskia", "Blastodinium", "Adenoides", "Peridinium",
+    "Scrippsiella", "Peridiniopsis", "Amphidiniella", "Thecadinium", "Ensiculifera", "Azadinium", "Brandtodinium", "Bysmatrum",
+    "Glenodiniopsis", "Cachonina", "Heterocapsa", "Durinskia", "Galeidinium", "Kryptoperidinium", "Herdmania", "Calciodinellum",
+    "Glenodinium", "Leonella", "Parvodinium", "Pentapharsodinium", "Theleodinium", "Thoracosphaera", "Gloeodinium", "Phytodinium",
+    "Prorocentrum", "Biecheleria", "Polarella", "Pelagodinium", "Protodinium", "Borghiella", "Symbiodinium", "Spatulodinium",
+    "Cladocopium","Breviolum","Durusdinium","Symbiodiniaceae_X","Effrenium","Fugacium","unclassified_Symbiodiniaceae","Zooxanthella",
+    "Ansanella","Biecheleriopsis","Centrodinium","Fukuyoa","Gambierdiscus","Spiniferites","Tripos"
+  )
+
+  # List of certainly non-photosynthetic Dinophyceae genera
+  non_photo_dino <- c(
+    "Chytriodinium", "Crypthecodinium", "Diplopsalopsis", "Impagidinium", "Islandinium",
+    "Nusuttodinium", "Oodinium", "Paulsenella", "Protoperidinium", "Sinophysis",
+    "Warnowia"
+  )
+
+  # List of non-phototrophic ochrophytes
+  non_photo_ochrophytes <- c(
+    "MOCH-3", "MOCH-4", "Pteridomonas", "Ciliophrys_infusionum", "Pedospumella", "Spumella", "Poteriospumella", "Oikomonas",
+    "Chrysophyceae_Clade-F", "Chrysophyceae_Clade-G", "Chrysophyceae_Clade-H", "Chrysophyceae_Clade-I",
+    "Chrysophyceae_Clade-EC2H", "Chrysophyceae_Clade-EC2I"
+  )
+
+  # Phototrophic groups among "Other Gyrista" and "Euglenophyceae"
+  other_photo <- c("Dictyochophyceae","Eustigmatophyceae", "Xanthophyceae", "Chrysoparadoxophyceae", "Olisthodiscophyceae", "Synchromophyceae","Euglenophyceae")
+
+  # Apply classification
+  data %>%
+    mutate(is_phyto = case_when(
+
+      # Rule 1: Phototrophic Gyrista classes & Euglenophyceae → Yes
+      apply(select(., Class:Order), 1, function(x) any(x %in% other_photo)) ~ "Yes",
+
+      # Rule 2: Not phytoplankton groups
+      taxo_phyto %in% c("Other Gyrista", "Other Stramenopiles", "Unclassified Archaeplastida",
+                        "Unclassified Gyrista", "Unclassified Stramenopiles","Other") ~ "No",
+
+      # Rule 3a: Unclassified Dinophyceae at order level → Uncertain
+      Class == "Dinophyceae" & (is.na(Order) | grepl("^unclassified", Order, ignore.case = TRUE)) ~ "Uncertain",
+
+      # Rule 3b: Dinophyceae but in certainly non-photo genera → No
+      Class == "Dinophyceae" & Genus %in% non_photo_dino ~ "No",
+
+      # Rule 3c: Dinophyceae but genus not phototrophic → Uncertain
+      Class == "Dinophyceae" & !(Genus %in% photo_dino) ~ "Uncertain",
+
+      # Rule 4: Match non-photo ochrophytes at any level → No
+      apply(select(., Domain:Species), 1, function(x) any(x %in% non_photo_ochrophytes)) ~ "No",
+
+      # Rule 5: All others → Yes
+      TRUE ~ "Yes"
+    ))
+}
+```
+
+# Function to add a "HAB species" column, with a "potentially" option
+```{r}
+hab_species <- function(data) {
+  # List of HABs species from PR2
+  habs <- c("Phaeocystis_globosa", "Phaeocystis_pouchetii", "Chrysochromulina_leadbeateri", "Prymnesium_calathiferum", "Prymnesium_faveolatum","Prymnesium_parvum", "Prymnesium_polylepis", "Prymnesium_zebrinum", "Dinophysis_acuminata", "Dinophysis_acuta", "Dinophysis_caudata", "Dinophysis_fortii", "Dinophysis_infundibulus", "Dinophysis_miles", "Dinophysis_norvegica", "Dinophysis_tripos", "Phalacroma_mitra", "Phalacroma_rotundatum", "Gonyaulax_bohaiensis", "Gonyaulax_spinifera", "Centrodinium_punctatum", "Protoceratium_reticulatum", "Alexandrium_affine", "Alexandrium_andersonii", "Alexandrium_australiense", "Alexandrium_catenella", "Alexandrium_fragae", "Alexandrium_hiranoi", "Alexandrium_leei", "Alexandrium_limii", "Alexandrium_minutum", "Alexandrium_monilatum", "Alexandrium_ogatae", "Alexandrium_ostenfeldii", "Alexandrium_pacificum", "Alexandrium_pseudogonyaulax", "Alexandrium_tamarense", "Alexandrium_tamiyavanichii", "Alexandrium_taylorii", "Coolia_canariensis", "Coolia_malayensis", "Coolia_tropicalis",  "Fukuyoa_paulensis", "Fukuyoa_ruetzleri", "Fukuyoa_yasumotoi", "Gambierdiscus_australes", "Gambierdiscus_balechii", "Gambierdiscus_belizeanus", "Gambierdiscus_caribaeus", "Gambierdiscus_carolinianus", "Gambierdiscus_carpenteri", "Gambierdiscus_cheloniae", "Gambierdiscus_excentricus", "Gambierdiscus_holmesii", "Gambierdiscus_honu", "Gambierdiscus_lapillus", "Gambierdiscus_lewisii", "Gambierdiscus_pacificus", "Gambierdiscus_polynesiensis", "Gambierdiscus_scabrosus", "Gambierdiscus_silvae", "Gambierdiscus_toxicus", "Ostreopsis_ovata", "Ostreopsis_rhodesiae", "Ostreopsis_siamensis", "Pyrodinium_bahamense",  "Akashiwo_sanguinea", "Amphidinium_carterae", "Amphidinium_gibbosum", "Amphidinium_massartii", "Gymnodinium_catenatum", "Margalefidinium_fulvescens", "Margalefidinium_polykrikoides", "Polykrikos_hartmannii", "Karenia_bicuneiformis", "Karenia_brevis","Karenia_longicanalis", "Karenia_mikimotoi", "Karenia_papilionacea", "Karenia_selliformis",  "Karlodinium_armiger", "Karlodinium_veneficum", "Takayama_acrotrocha", "Amphidoma_languida", "Azadinium_dexteroporum", "Azadinium_poporum", "Azadinium_spinosum", "Heterocapsa_circularisquama", "Vulcanodinium_rugosum", "Pfiesteria_piscicida", "Pfiesteria_shumwayae", "Prorocentrum_cassubicum", "Prorocentrum_concavum", "Prorocentrum_cordatum", "Prorocentrum_fukuyoi", "Prorocentrum_hoffmannianum", "Prorocentrum_leve", "Prorocentrum_lima", "Prorocentrum_mexicanum", "Prorocentrum_rhathymum", "Prorocentrum_texanum", "Nitzschia_bizertensis", "Pseudo-nitzschia_abrensis", "Pseudo-nitzschia_australis", "Pseudo-nitzschia_batesiana", "Pseudo-nitzschia_bipertita", "Pseudo-nitzschia_brasiliana", "Pseudo-nitzschia_caciantha", "Pseudo-nitzschia_calliantha", "Pseudo-nitzschia_cuspidata", "Pseudo-nitzschia_delicatissima", "Pseudo-nitzschia_fraudulenta", "Pseudo-nitzschia_fukuyoi", "Pseudo-nitzschia_galaxiae", "Pseudo-nitzschia_granii", "Pseudo-nitzschia_hasleana", "Pseudo-nitzschia_kodamae", "Pseudo-nitzschia_lundholmiae", "Pseudo-nitzschia_multiseries", "Pseudo-nitzschia_multistriata", "Pseudo-nitzschia_plurisecta", "Pseudo-nitzschia_pseudodelicatissima", "Pseudo-nitzschia_pungens", "Pseudo-nitzschia_seriata", "Pseudo-nitzschia_subcurvata", "Pseudo-nitzschia_subfraudulenta", "Pseudo-nitzschia_subpacifica", "Pseudo-nitzschia_turgidula", "Vicicitus_globosus", "Pseudochattonella_farcimen", "Pseudochattonella_verruculosa", "Chattonella_marina", "Chattonella_subsalsa", "Fibrocapsa_japonica","Heterosigma_akashiwo", "Phaeocystis_globosa:plas", "Chrysochromulina_leadbeateri:plas", "Prymnesium_calathiferum:plas", "Prymnesium_parvum:plas", "Prymnesium_polylepis:plas", "Prymnesium_zebrinum:plas", "Karenia_brevis:plas", "Karenia_mikimotoi:plas", "Karlodinium_armiger:plas", "Karlodinium_veneficum:plas", "Pseudo-nitzschia_calliantha:plas", "Pseudo-nitzschia_galaxiae:plas", "Pseudo-nitzschia_seriata:plas", "Pseudochattonella_verruculosa:plas", "Chattonella_marina:plas", "Chattonella_subsalsa:plas", "Fibrocapsa_japonica:plas", "Heterosigma_akashiwo:plas")
+
+  # Extract unique HAB genera from the species list
+  hab_genera <- habs %>%
+    str_remove(":plas$") %>%
+    str_extract("^[^_]+") %>% # extracts everything before _
+    unique()
+
+  data %>%
+    mutate(
+      is_hab = case_when(
+        # 1. Exact match → "Yes"
+        Species %in% habs                                          ~ "Yes",
+        # 2. HAB genus but species not identified → "Potentially"
+        (is.na(Species) | str_detect(Species, "_sp\\.?$")) &
+          Genus %in% hab_genera                                    ~ "Potentially",
+        # 3. Everything else → "No"
+        TRUE                                                       ~ "No"
+      )
+    )
+}
+```
+
+# Classification and filtering
+```{r}
+asvs_v9_habs <- asvs_v9 %>%
+  phyto_tax() %>%
+  relocate(taxo_phyto, .after = Species) %>%
+  flag_phyto() %>%
+  relocate(is_phyto, .after = taxo_phyto) %>%
+  hab_species() %>%
+  relocate(is_hab, .after = is_phyto)
+
+# The two samples taken at 40 m depth are removed
+deep_samples <- c("MC.40M.Jul.23", "MC.40.May.21")
+
+# Phytoplankton ASVs
+asvs_v9_onlyphyto_filtered <- asvs_v9_habs %>%
+  filter(is_phyto == "Yes") %>%
+  select(-all_of(deep_samples))
+
+# HAB species ASVs (species level)
+asvs_v9_onlyhabs_filtered <- asvs_v9_habs %>%
+  filter(is_hab == "Yes") %>%
+  select(-all_of(deep_samples))
+
+# HAB species + potentially HAB ASVs (genus level)
+asvs_v9_with_pot_filtered <- asvs_v9_onlyphyto_filtered %>%
+  filter(is_hab != "No")
+```
+
+# Shared settings
+```{r}
+# Sample columns: all columns after "is_hab"
+sample_cols <- colnames(asvs_v9_onlyphyto_filtered)[(which(colnames(asvs_v9_onlyphyto_filtered) == "is_hab") + 1):ncol(asvs_v9_onlyphyto_filtered)]
+
+# Samples of each site
+sample_cols_MC <- sample_cols[!str_detect(sample_cols, regex("^Sa", ignore_case = TRUE))]
+sample_cols_Sa <- sample_cols[!str_detect(sample_cols, regex("^MC", ignore_case = TRUE))]
+
+# Colors of the taxonomic groups
+base_colors <- c( "Dinophyceae" = "#058790",
+  "Haptophyta" = "#886998",
+  "Raphidophyceae" = "#910B37",
+  "Diatoms" = "#F88127",
+  "Dictyochophyceae" = "#85A873")
+
+# Colors of the seasons
+color_seasons <- c("Winter" = "lightblue",
+                  "Spring" = "chartreuse3",
+                  "Summer" = "deeppink2",
+                  "Autumn" = "sienna2")
+
+# Addition of a "season" column in data_env
+get_season <- function(date) {
+  month_day <- format(date, "%m-%d")
+  if (month_day >= "03-20" & month_day < "06-21") {
+    return("Spring")
+  } else if (month_day >= "06-21" & month_day < "09-22") {
+    return("Summer")
+  } else if (month_day >= "09-22" & month_day < "12-21") {
+    return("Autumn")
+  } else {
+    return("Winter")
+  }
+}
+
+data_env <- data_env %>%
+  mutate(Date = as.Date(Date)) %>%
+  mutate(season = sapply(Date, get_season)) %>%
+  relocate(season, .after = Date)
+
+# Spring periods, highlighted in green on the time series
+years <- data_env$Date %>% year() %>% unique() %>% sort()
+
+spring_dates <- tibble(
+  year = years,
+  Min = as.Date(paste0(years, "-03-20")),
+  Max = as.Date(paste0(years, "-06-21"))
+)
+```
+
+# Helper functions
+```{r}
+# Taxon names in italics for the legends (rendered with ggtext)
+italic <- function(x) paste0("<i>", str_replace_all(x, "_", " "), "</i>")
+
+# One color per taxon: shades of the color of its taxonomic group.
+# Built from all HAB taxa of the dataset, so that a taxon has the same color in every figure and at both sites.
+make_palette <- function(data, taxon) {
+  groups <- data %>%
+    distinct(taxon = .data[[taxon]], taxo_phyto) %>%
+    mutate(taxon = italic(taxon)) %>%
+    arrange(taxo_phyto, taxon) %>%
+    group_by(taxo_phyto) %>%
+    group_map(~ {
+      n <- nrow(.x)
+      base_col <- base_colors[[.y$taxo_phyto]]
+      colors <- if (n > 1) {
+        colorRampPalette(c(colorspace::lighten(base_col, 0.5), base_col))(n)
+      } else {
+        base_col
+      }
+      tibble(taxon = .x$taxon, color = colors)
+    }) %>%
+    bind_rows()
+
+  setNames(groups$color, groups$taxon)
+}
+
+# Long format: one row per taxon x sample, with sampling date and season
+to_long <- function(data, taxon, samples) {
+  data %>%
+    select(all_of(taxon), taxo_phyto, all_of(samples)) %>%
+    pivot_longer(cols = all_of(samples), names_to = "Sample", values_to = "nreads") %>%
+    left_join(data_env %>% select(Sample, Date, season), by = "Sample")
+}
+
+# Relative abundance (%) of each taxon within the HAB reads, for each level of `by`
+# (by = character(0): whole time series; "season"; "Date")
+hab_composition <- function(long, taxon, by = character(0)) {
+  long %>%
+    group_by(across(all_of(c(by, taxon, "taxo_phyto")))) %>%
+    summarise(total_reads = sum(nreads, na.rm = TRUE), .groups = "drop") %>%
+    group_by(across(all_of(by))) %>%
+    mutate(relative_abundance = 100 * total_reads / sum(total_reads)) %>%
+    ungroup()
+}
+
+# Relative abundance (%) of HABs in the phytoplankton reads, per sampling date
+rel_abun <- decostand(asvs_v9_onlyphyto_filtered[, sample_cols], MARGIN = 2, method = "total")
+rel_df <- bind_cols(asvs_v9_onlyphyto_filtered %>% select(-all_of(sample_cols)), rel_abun)
+
+hab_share_by_date <- function(samples, hab_levels) {
+  rel_df %>%
+    filter(is_hab %in% hab_levels) %>%
+    select(all_of(samples)) %>%
+    pivot_longer(cols = all_of(samples), names_to = "Sample", values_to = "value") %>%
+    left_join(data_env %>% select(Sample, Date), by = "Sample") %>%
+    group_by(Date) %>%
+    summarise(rel_abund = sum(value, na.rm = TRUE) * 100) %>%
+    ungroup() %>%
+    left_join(data_env %>% distinct(Date, season), by = "Date") %>%
+    mutate(season = factor(season, levels = c("Winter", "Spring", "Summer", "Autumn")))
+}
+```
+
+# Plotting functions
+```{r}
+plot_treemap <- function(comp, taxon, palette, title, legend_rows, by_season = FALSE) {
+  df <- comp %>%
+    mutate(
+      label = paste0(str_replace_all(.data[[taxon]], "_", " "), "\n", taxo_phyto, "\n", sprintf("%.1f%%", relative_abundance)),
+      fill  = factor(italic(.data[[taxon]]), levels = unique(names(palette)))
+    )
+
+  p <- ggplot(df, aes(area = relative_abundance, fill = fill, label = label, subgroup = fill)) +
+    geom_treemap() +
+    geom_treemap_text(colour = "black", place = "center", grow = FALSE, reflow = TRUE) +
+    geom_point(aes(x = 0, y = 0, color = taxo_phyto),
+               alpha = 0, size = 0) +
+    scale_fill_manual(name = taxon, values = palette) +
+    scale_color_manual(
+      name = "Taxonomic group",
+      values = base_colors,
+      guide = guide_legend(
+        override.aes = list(alpha = 1, size = 6, shape = 15)
+      )
+    ) +
+    labs(title = title) +
+    theme(
+      plot.title   = element_text(size = 36, face = "bold"),
+      legend.title = element_text(size = 28),
+      legend.text  = ggtext::element_markdown(size = 26),
+      legend.location = "plot",
+      strip.text       = element_text(size = 32, face = "bold", color = "gray20"),
+      strip.background = element_rect(fill = "gray95", color = "gray70"),
+      axis.ticks = element_blank(),
+      axis.text  = element_blank(),
+      axis.title   = element_blank()
+    ) +
+    guides(
+      fill = guide_legend(position = "right", nrow = legend_rows),
+      color = guide_legend(position = "bottom", nrow = 1,
+                override.aes = list(alpha = 1, size = 7, shape = 15))
+    )
+
+  if (by_season) p <- p + facet_wrap(~ season, scales = "free")
+  p
+}
+
+# Stacked bar chart, one bar per sampling date
+plot_bydate <- function(comp, taxon, palette, level) {
+  df <- comp %>%
+    mutate(fill = factor(italic(.data[[taxon]]), levels = unique(names(palette))))
+
+  ggplot(df, aes(x = factor(Date), y = relative_abundance, fill = fill)) +
+    geom_col(position = "stack", width = 0.9, colour = "gray40", linewidth = 0.15) +
+    scale_fill_manual(values = palette) +
+    labs(
+      title = paste("Relative abundance of HAB", level, "over time"),
+      x = "", y = paste("Relative Abundance of HAB", level)
+    ) +
+    theme_bw() +
+    theme(
+      plot.title   = element_text(size = 36, face = "bold"),
+      axis.text.x  = element_text(angle = 45, hjust = 1, vjust = 1, size = 26),
+      axis.text.y  = element_text(size = 26),
+      axis.title.y = element_text(size = 28),
+      legend.position = "none"
+    )
+}
+
+# Stacked bar chart, average of the per-date relative abundances for each month
+plot_monthly <- function(comp_bydate, taxon, palette, level) {
+  df <- comp_bydate %>%
+    mutate(month_num = lubridate::month(Date, label = TRUE, abbr = FALSE)) %>%  # "January", "February", etc.
+    group_by(across(all_of(c("month_num", taxon, "taxo_phyto")))) %>%
+    summarise(relative_abundance = mean(relative_abundance, na.rm = TRUE), .groups = "drop") %>%
+    mutate(
+      month_num = factor(month_num, levels = month.name),  # order Jan -> Dec
+      fill      = factor(italic(.data[[taxon]]), levels = unique(names(palette)))
+    )
+
+  ggplot(df, aes(x = month_num, y = relative_abundance, fill = fill)) +
+    geom_col(position = "stack") +
+    scale_fill_manual(values = palette) +
+    labs(
+      title = paste0("Monthly average of the relative abundance of HAB ", level, " (2020-2023)"),
+      x = "", y = paste("Relative Abundance of HAB", level)
+    ) +
+    theme_bw() +
+    theme(
+      plot.title   = element_text(size = 36, face = "bold"),
+      axis.text.x  = element_text(angle = 45, hjust = 1, vjust = 1, size = 26),
+      axis.text.y  = element_text(size = 26),
+      axis.title.y = element_text(size = 28),
+      legend.position = "none"
+    )
+}
+
+# Time series of the HAB share of phytoplankton reads, springs highlighted in green
+plot_timeseries <- function(share) {
+  ggplot() +
+    geom_rect(data = spring_dates, aes(xmin = Min, xmax = Max, ymin = -Inf, ymax = Inf),
+              alpha = 0.25, fill = "green4") +
+    geom_line(data = share, aes(y = rel_abund, x = Date),
+              color = "black", linetype = "dashed", linewidth = 1) +
+    geom_point(data = share, aes(y = rel_abund, x = Date),
+               color = "gray30", size = 3) +
+    theme_bw() +
+    labs(title = "", x = "", y = "HAB Relative Abundance (%) of Phytoplankton Reads") +
+    scale_x_date(date_breaks = "4 months", expand = c(.04, 0)) +
+    theme(
+      axis.title.x     = element_text(size = 34, hjust = 0.5),
+      axis.title.y     = element_text(size = 34, hjust = 0.5),
+      axis.text.x      = element_text(size = 30, angle = 45, hjust = .9, vjust = .9),
+      axis.text.y      = element_text(size = 30)
+    )
+}
+
+# Boxplots by season, pairwise t-tests with Bonferroni correction
+plot_boxplot <- function(share) {
+  ggplot(share, aes(x = season, y = rel_abund)) +
+    geom_jitter(
+      width = 0.2,
+      size = 4.5,
+      color = "black",
+      alpha = 0.8
+    ) +
+    geom_boxplot(
+      aes(fill = season),
+      alpha = 0.7,
+      outlier.shape = NA,
+      lwd = 0.8,
+      color = "gray30"
+    ) +
+    geom_pwc(
+      method = "t_test",
+      p.adjust.method = "bonferroni",
+      p.adjust.by = "panel",
+      label = "p.adj.signif",
+      hide.ns = TRUE,
+      label.size = 10,
+      size = 0.8,
+      step.increase = 0.08
+    ) +
+    scale_fill_manual(
+      name = "",
+      values = color_seasons,
+      guide = guide_legend(override.aes = list(alpha = 0.7))
+    ) +
+    labs(
+      title = "",
+      x = "", y = "HAB Relative Abundance of Phytoplankton Reads"
+    ) +
+    theme_bw() +
+    theme(
+      axis.title.x     = element_text(size = 34, hjust = 0.5),
+      axis.title.y     = element_text(size = 34, hjust = 0.5),
+      axis.text.x      = element_text(size = 30),
+      axis.text.y      = element_text(size = 30),
+      legend.title     = element_text(size = 30),
+      legend.text      = element_text(size = 30),
+      legend.position  = "bottom",
+      panel.grid.minor = element_blank()
+    )
+}
+```
+
+# Data used by the figures
+```{r}
+# Color palettes (same colors for a given taxon in all figures)
+species_colors <- make_palette(asvs_v9_onlyhabs_filtered, "Species")
+genus_colors   <- make_palette(asvs_v9_with_pot_filtered, "Genus")
+
+# Long-format tables, by site
+long_species_MC <- to_long(asvs_v9_onlyhabs_filtered, "Species", sample_cols_MC)
+long_species_Sa <- to_long(asvs_v9_onlyhabs_filtered, "Species", sample_cols_Sa)
+long_genus_MC   <- to_long(asvs_v9_with_pot_filtered, "Genus", sample_cols_MC)
+long_genus_Sa   <- to_long(asvs_v9_with_pot_filtered, "Genus", sample_cols_Sa)
+
+# HAB community composition per sampling date
+bydate_species_MC <- hab_composition(long_species_MC, "Species", by = "Date")
+bydate_species_Sa <- hab_composition(long_species_Sa, "Species", by = "Date")
+bydate_genus_MC   <- hab_composition(long_genus_MC, "Genus", by = "Date")
+bydate_genus_Sa   <- hab_composition(long_genus_Sa, "Genus", by = "Date")
+
+# HAB share of phytoplankton reads at Mare Chiara
+share_species_MC <- hab_share_by_date(sample_cols_MC, "Yes")
+share_genus_MC   <- hab_share_by_date(sample_cols_MC, c("Yes", "Potentially"))
+```
+
+# MARE CHIARA
+
+# FIGURE S3 A: Time series at genus level ("Potentially HABs" included)
+```{r}
+timeseries_genus_MC <- plot_timeseries(share_genus_MC)
+timeseries_genus_MC
+
+ggsave("FigS3A_MC_timeseries_genus.pdf", plot = timeseries_genus_MC, width = 20, height = 14)
+```
+
+# FIGURE S3 B: Boxplot by season at genus level ("Potentially HABs" included)
+```{r}
+boxplot_genus_MC <- plot_boxplot(share_genus_MC)
+boxplot_genus_MC
+
+ggsave("FigS3B_MC_boxplot_season_genus.pdf", plot = boxplot_genus_MC, width = 17, height = 12)
+```
+
+# FIGURE S3 C: Monthly average at genus level ("Potentially HABs" included)
+```{r}
+monthly_genus_MC <- plot_monthly(bydate_genus_MC, "Genus", genus_colors, "genus")
+monthly_genus_MC
+
+ggsave("FigS3C_MC_barplot_monthly_genus.pdf", plot = monthly_genus_MC, width = 20, height = 11)
+```
+
+# FIGURE S3 D: Treemap by season at genus level ("Potentially HABs" included)
+```{r}
+treemap_genus_season_MC <- plot_treemap(
+  hab_composition(long_genus_MC, "Genus", by = "season") %>%
+    mutate(season = factor(season, levels = c("Spring", "Summer", "Autumn", "Winter"))),
+  "Genus", genus_colors, "Relative abundance of HAB genus", legend_rows = 24, by_season = TRUE)
+treemap_genus_season_MC
+
+ggsave("FigS3D_MC_treemap_genus_season.pdf", plot = treemap_genus_season_MC, width = 16, height = 11)
+```
+
+# FIGURE S4 A: Time series at species level
+```{r}
+timeseries_species_MC <- plot_timeseries(share_species_MC)
+timeseries_species_MC
+
+ggsave("FigS4A_MC_timeseries_species.pdf", plot = timeseries_species_MC, width = 20, height = 14)
+```
+
+# FIGURE S4 B: Boxplot by season at species level
+```{r}
+boxplot_species_MC <- plot_boxplot(share_species_MC)
+boxplot_species_MC
+
+ggsave("FigS4B_MC_boxplot_season_species.pdf", plot = boxplot_species_MC, width = 17, height = 12)
+```
+
+# FIGURE S4 C: Monthly average at species level
+```{r}
+monthly_species_MC <- plot_monthly(bydate_species_MC, "Species", species_colors, "species")
+monthly_species_MC
+
+ggsave("FigS4C_MC_barplot_monthly_species.pdf", plot = monthly_species_MC, width = 20, height = 11)
+```
+
+# FIGURE S4 D: Treemap by season at species level
+```{r}
+treemap_species_season_MC <- plot_treemap(
+  hab_composition(long_species_MC, "Species", by = "season") %>%
+    mutate(season = factor(season, levels = c("Spring", "Summer", "Autumn", "Winter"))),
+  "Species", species_colors, "Relative abundance of HAB species", legend_rows = 30, by_season = TRUE)
+treemap_species_season_MC
+
+ggsave("FigS4D_MC_treemap_species_season.pdf", plot = treemap_species_season_MC, width = 16, height = 12)
+```
+
+# MARE CHIARA AND SARNO
+
+# FIGURE S5: Treemaps at genus level ("Potentially HABs" included)
+```{r}
+treemap_genus_MC <- plot_treemap(hab_composition(long_genus_MC, "Genus"),
+                                 "Genus", genus_colors, "Relative abundance of HAB genus", legend_rows = 24)
+treemap_genus_MC
+ggsave("FigS5_MC_treemap_genus.pdf", plot = treemap_genus_MC, width = 16, height = 12)
+
+treemap_genus_Sa <- plot_treemap(hab_composition(long_genus_Sa, "Genus"),
+                                 "Genus", genus_colors, "Relative abundance of HAB genus", legend_rows = 24)
+treemap_genus_Sa
+ggsave("FigS5_Sa_treemap_genus.pdf", plot = treemap_genus_Sa, width = 16, height = 12)
+```
+
+# FIGURE S5: Stacked bar charts per sampling date at genus level ("Potentially HABs" included)
+```{r}
+bydate_genus_plot_MC <- plot_bydate(bydate_genus_MC, "Genus", genus_colors, "genus")
+bydate_genus_plot_MC
+ggsave("FigS5_MC_barplot_bydate_genus.pdf", plot = bydate_genus_plot_MC, width = 20, height = 11)
+
+bydate_genus_plot_Sa <- plot_bydate(bydate_genus_Sa, "Genus", genus_colors, "genus")
+bydate_genus_plot_Sa
+ggsave("FigS5_Sa_barplot_bydate_genus.pdf", plot = bydate_genus_plot_Sa, width = 20, height = 11)
+```
+
+# FIGURE S6: Treemaps at species level
+```{r}
+treemap_species_MC <- plot_treemap(hab_composition(long_species_MC, "Species"),
+                                   "Species", species_colors, "Relative abundance of HAB species", legend_rows = 30)
+treemap_species_MC
+ggsave("FigS6_MC_treemap_species.pdf", plot = treemap_species_MC, width = 16, height = 12)
+
+treemap_species_Sa <- plot_treemap(hab_composition(long_species_Sa, "Species"),
+                                   "Species", species_colors, "Relative abundance of HAB species", legend_rows = 30)
+treemap_species_Sa
+ggsave("FigS6_Sa_treemap_species.pdf", plot = treemap_species_Sa, width = 16, height = 12)
+```
+
+# FIGURE S6: Stacked bar charts per sampling date at species level
+```{r}
+bydate_species_plot_MC <- plot_bydate(bydate_species_MC, "Species", species_colors, "species")
+bydate_species_plot_MC
+ggsave("FigS6_MC_barplot_bydate_species.pdf", plot = bydate_species_plot_MC, width = 20, height = 11)
+
+bydate_species_plot_Sa <- plot_bydate(bydate_species_Sa, "Species", species_colors, "species")
+bydate_species_plot_Sa
+ggsave("FigS6_Sa_barplot_bydate_species.pdf", plot = bydate_species_plot_Sa, width = 20, height = 11)
+```

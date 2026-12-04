@@ -1,0 +1,4 @@
+sampleID,eventDate,decimalLatitude,decimalLongitude,method
+S1,2020-01-01,40,14,18S rRNA V9
+S2,2020-02-01T11:00:00,40,14,18S rRNA V9
+S3,2020-03-01,40,14,18S rRNA V9

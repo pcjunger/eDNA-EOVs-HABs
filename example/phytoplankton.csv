@@ -1,0 +1,5 @@
+asv_id,Genus,Species,is_phyto,taxo_phyto,S1,S2,S3
+a,Alexandrium,Alexandrium_minutum,Yes,Dinophyceae,20,0,0
+b,Alexandrium,Alexandrium_sp,Yes,Dinophyceae,10,0,0
+c,Alexandrium,Alexandrium_other,Yes,Dinophyceae,0,20,0
+d,Micromonas,Micromonas_commoda,Yes,Other Chlorophyta,70,80,0
